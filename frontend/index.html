@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AfterSignal — Stable Succession on Arc</title>
+<style>
+  body{font-family:system-ui,sans-serif;max-width:760px;margin:2rem auto;padding:0 1rem;background:#0b1020;color:#e8ecf8}
+  .card{background:#141b33;border:1px solid #26305a;border-radius:12px;padding:1rem 1.25rem;margin:1rem 0}
+  button{background:#3b6fe0;color:#fff;border:0;border-radius:8px;padding:.55rem 1rem;cursor:pointer;margin:.2rem .2rem .2rem 0}
+  button:disabled{opacity:.45;cursor:default}
+  input,select{background:#0b1020;color:#e8ecf8;border:1px solid #26305a;border-radius:8px;padding:.5rem;width:100%;box-sizing:border-box;margin:.25rem 0}
+  .row{display:flex;gap:.5rem}.row>*{flex:1}
+  .muted{color:#93a0c4;font-size:.9em}.big{font-size:1.6em;font-weight:700}
+  code{word-break:break-all} #log{white-space:pre-wrap;font-size:.85em}
+</style>
+</head>
+<body>
+<h1>AfterSignal — Stable Succession on Arc</h1>
+<p class="muted">Proof-of-life USDC/EURC inheritance vault on Circle Arc Testnet (chain 5042002).
+Heartbeat while you're alive; after inactivity + grace, heirs claim on Arc or bridge via CCTP.
+Testnet only — get funds at <a href="https://faucet.circle.com" style="color:#8fb3ff">faucet.circle.com</a>.</p>
+
+<div class="card">
+  <button id="connect">Connect wallet (adds Arc Testnet)</button>
+  <span id="account" class="muted"></span>
+  <label class="muted">Vault address</label>
+  <input id="vault" placeholder="0x… StableSuccessionVault">
+  <button id="refresh">Refresh status</button>
+  <div id="status" class="big">—</div>
+  <div id="details" class="muted"></div>
+</div>
+
+<div class="card">
+  <h3>Owner</h3>
+  <button id="heartbeat">♥ Heartbeat (proof of life)</button>
+  <div class="row">
+    <select id="depToken"><option value="usdc">USDC</option><option value="eurc">EURC</option></select>
+    <input id="depAmount" type="number" step="0.01" placeholder="Amount">
+  </div>
+  <button id="deposit">Approve + deposit</button>
+</div>
+
+<div class="card">
+  <h3>Beneficiary</h3>
+  <button id="claimAll">Claim USDC + EURC on Arc</button>
+  <div class="row">
+    <select id="bridgeToken"><option value="usdc">USDC</option><option value="eurc">EURC</option></select>
+    <select id="bridgeDomain">
+      <option value="6">→ Base (CCTP domain 6)</option>
+      <option value="0">→ Ethereum (domain 0)</option>
+      <option value="3">→ Arbitrum (domain 3)</option>
+      <option value="2">→ Optimism (domain 2)</option>
+    </select>
+  </div>
+  <button id="bridge">Claim &amp; bridge via CCTP V2 (full balance)</button>
+  <p class="muted">Burns on Arc (domain 26), mints natively to your address on the destination chain.
+  Relay <code>receiveMessage</code> on the destination MessageTransmitterV2 after Circle attestation.</p>
+</div>
+
+<div class="card"><h3>Log</h3><div id="log"></div></div>
+
+<script src="https://cdn.jsdelivr.net/npm/ethers@6.13.4/dist/ethers.umd.min.js"></script>
+<script>
+const ARC = { chainId: "0x4cef52", chainName: "Arc Testnet",
+  nativeCurrency: { name: "USDC", symbol: "USDC", decimals: 18 },
+  rpcUrls: ["https://rpc.testnet.arc.io"], blockExplorerUrls: ["https://explorer.testnet.arc.io"] };
+const TOKENS = { usdc: "0x3600000000000000000000000000000000000000",
+                 eurc: "0x89B50855Aa3bE2F677cD6303Cec089B5F319D72a" };
+const VAULT_ABI = [
+  "function status() view returns (uint8)", "function deadline() view returns (uint256)",
+  "function graceEnd() view returns (uint256)", "function owner() view returns (address)",
+  "function accounted(address) view returns (uint256)",
+  "function claimable(address,address) view returns (uint256)",
+  "function heartbeat()", "function deposit(address,uint256)", "function claimAll()",
+  "function claimAndBridge(address,uint256,uint32,address,uint256,uint32) returns (uint64)"];
+const ERC20_ABI = ["function approve(address,uint256) returns (bool)", "function balanceOf(address) view returns (uint256)"];
+const STATUS = ["Active — owner alive", "Grace — heartbeat or guardian veto cancels", "Releasable", "Released"];
+let provider, signer, account;
+const $ = id => document.getElementById(id);
+const log = m => { $("log").textContent += m + "\n"; };
+const fmt = v => ethers.formatUnits(v, 6);
+
+$("connect").onclick = async () => {
+  if (!window.ethereum) return log("No injected wallet found.");
+  try { await window.ethereum.request({ method: "wallet_addEthereumChain", params: [ARC] }); } catch (e) { log("addChain: " + e.message); }
+  provider = new ethers.BrowserProvider(window.ethereum);
+  signer = await provider.getSigner();
+  account = await signer.getAddress();
+  $("account").textContent = account;
+  log("Connected " + account);
+};
+const vault = () => new ethers.Contract($("vault").value.trim(), VAULT_ABI, signer);
+
+$("refresh").onclick = async () => {
+  const v = vault();
+  const [st, dl, ge, own, accU, accE, clU, clE] = await Promise.all([
+    v.status(), v.deadline(), v.graceEnd(), v.owner(),
+    v.accounted(TOKENS.usdc), v.accounted(TOKENS.eurc),
+    v.claimable(account, TOKENS.usdc), v.claimable(account, TOKENS.eurc)]);
+  $("status").textContent = STATUS[Number(st)];
+  $("details").innerHTML =
+    `Owner <code>${own}</code><br>Deadline ${new Date(Number(dl) * 1000).toLocaleString()} · ` +
+    `Grace ends ${new Date(Number(ge) * 1000).toLocaleString()}<br>` +
+    `Vault holds ${fmt(accU)} USDC · ${fmt(accE)} EURC<br>` +
+    `Your claimable: ${fmt(clU)} USDC · ${fmt(clE)} EURC`;
+};
+$("heartbeat").onclick = async () => { const tx = await vault().heartbeat(); log("heartbeat " + tx.hash); await tx.wait(); log("confirmed"); };
+$("deposit").onclick = async () => {
+  const token = TOKENS[$("depToken").value];
+  const amount = ethers.parseUnits($("depAmount").value, 6);
+  const erc20 = new ethers.Contract(token, ERC20_ABI, signer);
+  log("approve…"); await (await erc20.approve($("vault").value.trim(), amount)).wait();
+  const tx = await vault().deposit(token, amount); log("deposit " + tx.hash); await tx.wait(); log("confirmed");
+};
+$("claimAll").onclick = async () => { const tx = await vault().claimAll(); log("claimAll " + tx.hash); await tx.wait(); log("confirmed"); };
+$("bridge").onclick = async () => {
+  const token = TOKENS[$("bridgeToken").value];
+  // amount 0 = full claimable; maxFee 0 + finalized threshold 2000 (no fast fee)
+  const tx = await vault().claimAndBridge(token, 0, Number($("bridgeDomain").value), account, 0, 2000);
+  log("claimAndBridge (CCTP burn on Arc) " + tx.hash); await tx.wait();
+  log("Burn confirmed. Fetch attestation from Circle Iris API, then receiveMessage on destination.");
+};
+</script>
+</body>
+</html>
